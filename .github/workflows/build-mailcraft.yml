@@ -1,0 +1,95 @@
+name: Build MailCraft Android
+
+on:
+  schedule:
+    - cron: "0 6 * * *" # Sprawdza codziennie o 06:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      should_build: ${{ steps.check.outputs.should_build }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="$(curl -fsSL https://api.github.com/repos/UCSLabs/mailcraft/releases/latest | jq -r '.tag_name')"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "Release $TAG already exists."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "New release $TAG found."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: UCSLabs/mailcraft
+          ref: ${{ needs.check.outputs.tag }}
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Install Android SDK components
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358" > /dev/null
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked --version 4.1.2
+
+      - name: Build and sign APK
+        env:
+          TAG: ${{ needs.check.outputs.tag }}
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          CODE="$(cargo run --locked --quiet --package xtask -- version-code "$VERSION")"
+
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          (cd apps/mailcraft-android && ./gradlew --console=plain --no-daemon \
+            -PversionName="$VERSION" -PversionCode="$CODE" :app:assembleRelease)
+
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/mailcraft.jks"
+          BT="$ANDROID_HOME/build-tools/36.0.0"
+          UNSIGNED="apps/mailcraft-android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          ALIGNED="$RUNNER_TEMP/aligned.apk"
+          SIGNED="mailcraft-${VERSION}-android.apk"
+
+          "$BT/zipalign" -p 4 "$UNSIGNED" "$ALIGNED"
+          "$BT/apksigner" sign \
+            --ks "$RUNNER_TEMP/mailcraft.jks" \
+            --ks-key-alias mailcraft \
+            --ks-pass "pass:$KEYSTORE_PASSWORD" \
+            --key-pass "pass:$KEYSTORE_PASSWORD" \
+            --out "$SIGNED" "$ALIGNED"
+          "$BT/apksigner" verify "$SIGNED"
+          rm -f "$RUNNER_TEMP/mailcraft.jks"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          VERSION="${TAG#v}"
+          gh release create "$TAG" "mailcraft-${VERSION}-android.apk" \
+            --repo "${{ github.repository }}" \
+            --title "MailCraft $TAG" \
+            --notes "Automated Android APK build of UCSLabs/mailcraft $TAG."
